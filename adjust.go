@@ -58,9 +58,30 @@ func (img *linearImage) whiteBalance(ctx context.Context, cfg WhiteBalanceConfig
 }
 
 func (img *linearImage) autoExposure(ctx context.Context, cfg ExposureConfig) (float64, float64, error) {
+	black, white, adjustment, err := img.prepareExposure(ctx, cfg)
+	if err != nil || !adjustment.enabled {
+		return black, white, err
+	}
+	err = processRows(ctx, img.w, img.h, func(y int) {
+		for x := 0; x < img.w; x++ {
+			applyExposure(&img.pix[y*img.w+x], adjustment)
+		}
+	})
+	return black, white, err
+}
+
+type exposureAdjustment struct {
+	enabled     bool
+	black       float64
+	span        float64
+	outputBlack float64
+	outputSpan  float64
+}
+
+func (img *linearImage) prepareExposure(ctx context.Context, cfg ExposureConfig) (float64, float64, exposureAdjustment, error) {
 	black, white, count, err := img.luminanceRange(ctx, cfg.BlackPercentile, cfg.WhitePercentile)
 	if err != nil || count == 0 {
-		return 0, 1, err
+		return 0, 1, exposureAdjustment{}, err
 	}
 	if white-black < cfg.MinRange {
 		mid := (black + white) / 2
@@ -70,45 +91,69 @@ func (img *linearImage) autoExposure(ctx context.Context, cfg ExposureConfig) (f
 	}
 	denom := white - black
 	if denom <= 1e-12 {
-		return black, white, nil
+		return black, white, exposureAdjustment{}, nil
 	}
-	err = processRows(ctx, img.w, img.h, func(y int) {
-		for x := 0; x < img.w; x++ {
-			p := &img.pix[y*img.w+x]
-			currentY := luminance(*p)
-			normalized := clamp01((float64(currentY) - black) / denom)
-			target := cfg.OutputBlack + normalized*(cfg.OutputWhite-cfg.OutputBlack)
-			applyLuminanceFrom(p, currentY, float32(target))
-		}
-	})
-	return black, white, err
+	return black, white, exposureAdjustment{
+		enabled: true, black: black, span: denom,
+		outputBlack: cfg.OutputBlack, outputSpan: cfg.OutputWhite - cfg.OutputBlack,
+	}, nil
+}
+
+func applyExposure(p *pixel, adjustment exposureAdjustment) {
+	currentY := luminance(*p)
+	normalized := clamp01((float64(currentY) - adjustment.black) / adjustment.span)
+	target := adjustment.outputBlack + normalized*adjustment.outputSpan
+	applyLuminanceFrom(p, currentY, float32(target))
 }
 
 func (img *linearImage) toneCurve(ctx context.Context, strength float64) error {
 	return processRows(ctx, img.w, img.h, func(y int) {
 		for x := 0; x < img.w; x++ {
-			p := &img.pix[y*img.w+x]
-			currentY := luminance(*p)
-			yv := clamp01(float64(currentY))
-			perceptual := clamp01((116*labF(yv) - 16) / 100)
-			sCurve := perceptual * perceptual * (3 - 2*perceptual)
-			targetL := perceptual + (sCurve-perceptual)*strength
-			targetY := labInvF((targetL*100 + 16) / 116)
-			applyLuminanceFrom(p, currentY, float32(targetY))
+			applyToneCurve(&img.pix[y*img.w+x], strength)
 		}
 	})
+}
+
+func applyToneCurve(p *pixel, strength float64) {
+	currentY := luminance(*p)
+	yv := clamp01(float64(currentY))
+	perceptual := clamp01((116*labF(yv) - 16) / 100)
+	sCurve := perceptual * perceptual * (3 - 2*perceptual)
+	targetL := perceptual + (sCurve-perceptual)*strength
+	targetY := labInvF((targetL*100 + 16) / 116)
+	applyLuminanceFrom(p, currentY, float32(targetY))
 }
 
 func (img *linearImage) adjustSaturation(ctx context.Context, cfg SaturationConfig) error {
 	return processRows(ctx, img.w, img.h, func(y int) {
 		for x := 0; x < img.w; x++ {
+			applySaturation(&img.pix[y*img.w+x], cfg)
+		}
+	})
+}
+
+func applySaturation(p *pixel, cfg SaturationConfig) {
+	yv := clamp01(float64(luminance(*p)))
+	shadowWeight := clamp01((0.35 - yv) / 0.35)
+	highlightWeight := clamp01((yv - 0.70) / 0.30)
+	gain := cfg.Gain * (1 + cfg.ShadowBoost*shadowWeight - cfg.HighlightReduction*highlightWeight)
+	l, a, b := linearRGBToLab(float64(p.r), float64(p.g), float64(p.b))
+	setLabChromaInGamut(p, l, a, b, gain)
+}
+
+func (img *linearImage) applyGlobalAdjustments(ctx context.Context, exposure exposureAdjustment, toneStrength float64, saturation *SaturationConfig) error {
+	return processRows(ctx, img.w, img.h, func(y int) {
+		for x := 0; x < img.w; x++ {
 			p := &img.pix[y*img.w+x]
-			yv := clamp01(float64(luminance(*p)))
-			shadowWeight := clamp01((0.35 - yv) / 0.35)
-			highlightWeight := clamp01((yv - 0.70) / 0.30)
-			gain := cfg.Gain * (1 + cfg.ShadowBoost*shadowWeight - cfg.HighlightReduction*highlightWeight)
-			l, a, b := linearRGBToLab(float64(p.r), float64(p.g), float64(p.b))
-			setLabChromaInGamut(p, l, a, b, gain)
+			if exposure.enabled {
+				applyExposure(p, exposure)
+			}
+			if toneStrength > 0 {
+				applyToneCurve(p, toneStrength)
+			}
+			if saturation != nil {
+				applySaturation(p, *saturation)
+			}
 		}
 	})
 }

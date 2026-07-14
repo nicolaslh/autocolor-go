@@ -99,19 +99,23 @@ func (p *Processor) processLinear(ctx context.Context, src image.Image) (*linear
 			return nil, report, err
 		}
 	}
+	var exposure exposureAdjustment
 	if p.config.Exposure.Enabled {
-		report.BlackPoint, report.WhitePoint, err = work.autoExposure(ctx, p.config.Exposure)
+		report.BlackPoint, report.WhitePoint, exposure, err = work.prepareExposure(ctx, p.config.Exposure)
 		if err != nil {
 			return nil, report, err
 		}
 	}
+	toneStrength := 0.0
 	if p.config.Tone.Enabled && p.config.Tone.Strength > 0 {
-		if err = work.toneCurve(ctx, p.config.Tone.Strength); err != nil {
-			return nil, report, err
-		}
+		toneStrength = p.config.Tone.Strength
 	}
+	var saturation *SaturationConfig
 	if p.config.Saturation.Enabled && (p.config.Saturation.Gain != 1 || p.config.Saturation.ShadowBoost > 0 || p.config.Saturation.HighlightReduction > 0) {
-		if err = work.adjustSaturation(ctx, p.config.Saturation); err != nil {
+		saturation = &p.config.Saturation
+	}
+	if exposure.enabled || toneStrength > 0 || saturation != nil {
+		if err = work.applyGlobalAdjustments(ctx, exposure, toneStrength, saturation); err != nil {
 			return nil, report, err
 		}
 	}

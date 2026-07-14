@@ -149,3 +149,59 @@ func TestParallelStagesMatchSingleThreadOutput(t *testing.T) {
 		t.Fatalf("parallel report = %+v; single-thread report = %+v", parallelReport, singleReport)
 	}
 }
+
+func TestFusedGlobalAdjustmentsMatchSeparateStages(t *testing.T) {
+	src := image.NewNRGBA64(image.Rect(0, 0, 223, 157))
+	for y := 0; y < src.Bounds().Dy(); y++ {
+		for x := 0; x < src.Bounds().Dx(); x++ {
+			src.SetNRGBA64(x, y, color.NRGBA64{
+				R: uint16((x*211 + y*37) % 65536),
+				G: uint16((x*67 + y*173) % 65536),
+				B: uint16((x*139 + y*83) % 65536),
+				A: uint16(8192 + (x*43+y*59)%57344),
+			})
+		}
+	}
+	cfg := DefaultConfig()
+	processor, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fused, fusedReport, err := processor.ProcessWithReport16(context.Background(), src)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	separate, err := newLinearImage(context.Background(), src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	separateReport := Report{RedGain: 1, GreenGain: 1, BlueGain: 1}
+	separateReport.RedGain, separateReport.GreenGain, separateReport.BlueGain, separateReport.WhiteBalanceConfidence, err = separate.whiteBalance(context.Background(), cfg.WhiteBalance)
+	if err != nil {
+		t.Fatal(err)
+	}
+	separateReport.BlackPoint, separateReport.WhitePoint, err = separate.autoExposure(context.Background(), cfg.Exposure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = separate.toneCurve(context.Background(), cfg.Tone.Strength); err != nil {
+		t.Fatal(err)
+	}
+	if err = separate.adjustSaturation(context.Background(), cfg.Saturation); err != nil {
+		t.Fatal(err)
+	}
+	if err = separate.sharpen(context.Background(), cfg.Sharpen); err != nil {
+		t.Fatal(err)
+	}
+	separate16, err := separate.nrgba64(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(fused.Pix, separate16.Pix) {
+		t.Fatal("fused global adjustments changed output pixels")
+	}
+	if fusedReport != separateReport {
+		t.Fatalf("fused report = %+v; separate-stage report = %+v", fusedReport, separateReport)
+	}
+}
