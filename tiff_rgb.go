@@ -2,6 +2,7 @@ package autocolor
 
 import (
 	"compress/zlib"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"image"
@@ -27,9 +28,23 @@ type rgbTIFFEntry struct {
 
 func encodeRGBTIFF(w io.Writer, img image.Image, depth int, compression tiff.CompressionType, dpi int, background color.Color) error {
 	bounds := img.Bounds()
-	width, height := bounds.Dx(), bounds.Dy()
+	return encodeRGBTIFFStream(w, bounds.Dx(), bounds.Dy(), depth, compression, dpi, func(dst io.Writer) error {
+		return writeRGBTIFFPixels(dst, img, depth, background)
+	})
+}
+
+func encodeLinearRGBTIFF(ctx context.Context, w io.Writer, img *linearImage, depth int, options EncodeOptions) error {
+	return encodeRGBTIFFStream(w, img.w, img.h, depth, options.TIFFCompression, options.DPI, func(dst io.Writer) error {
+		return writeLinearRGBTIFFPixels(ctx, dst, img, depth, options.Background)
+	})
+}
+
+func encodeRGBTIFFStream(w io.Writer, width, height, depth int, compression tiff.CompressionType, dpi int, writePixels func(io.Writer) error) error {
 	if width <= 0 || height <= 0 {
 		return fmt.Errorf("empty image")
+	}
+	if compression != tiff.Uncompressed && compression != tiff.Deflate {
+		return fmt.Errorf("TIFF encoder supports only uncompressed or deflate compression")
 	}
 	if dpi == 0 {
 		dpi = 300
@@ -59,7 +74,7 @@ func encodeRGBTIFF(w io.Writer, img image.Image, depth int, compression tiff.Com
 			_ = os.Remove(compressedPath)
 		}()
 		zw := zlib.NewWriter(compressed)
-		if err = writeRGBTIFFPixels(zw, img, depth, background); err != nil {
+		if err = writePixels(zw); err != nil {
 			_ = zw.Close()
 			return err
 		}
@@ -88,7 +103,7 @@ func encodeRGBTIFF(w io.Writer, img image.Image, depth int, compression tiff.Com
 		}
 		return nil
 	}
-	return writeRGBTIFFPixels(w, img, depth, background)
+	return writePixels(w)
 }
 
 func writeRGBTIFFHeader(w io.Writer, width, height uint32, depth, compression uint16, dataSize, dpi uint32) error {
@@ -153,35 +168,123 @@ func writeRGBTIFFHeader(w io.Writer, width, height uint32, depth, compression ui
 
 func writeRGBTIFFPixels(w io.Writer, img image.Image, depth int, background color.Color) error {
 	bounds := img.Bounds()
-	bg := color.NRGBA64{R: 65535, G: 65535, B: 65535, A: 65535}
-	if background != nil {
-		bg = color.NRGBA64Model.Convert(background).(color.NRGBA64)
-	}
+	bg := tiffBackground(background)
 	row := make([]byte, bounds.Dx()*3*(depth/8))
+	switch typed := img.(type) {
+	case *image.NRGBA64:
+		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+			offset := 0
+			for x := bounds.Min.X; x < bounds.Max.X; x++ {
+				i := typed.PixOffset(x, y)
+				c := color.NRGBA64{
+					R: binary.BigEndian.Uint16(typed.Pix[i+0 : i+2]),
+					G: binary.BigEndian.Uint16(typed.Pix[i+2 : i+4]),
+					B: binary.BigEndian.Uint16(typed.Pix[i+4 : i+6]),
+					A: binary.BigEndian.Uint16(typed.Pix[i+6 : i+8]),
+				}
+				offset = putRGBTIFFPixel(row, offset, depth, c, bg)
+			}
+			if err := writeRGBTIFFRow(w, row); err != nil {
+				return err
+			}
+		}
+		return nil
+	case *image.NRGBA:
+		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+			offset := 0
+			for x := bounds.Min.X; x < bounds.Max.X; x++ {
+				i := typed.PixOffset(x, y)
+				c := color.NRGBA64{
+					R: uint16(typed.Pix[i+0]) * 257,
+					G: uint16(typed.Pix[i+1]) * 257,
+					B: uint16(typed.Pix[i+2]) * 257,
+					A: uint16(typed.Pix[i+3]) * 257,
+				}
+				offset = putRGBTIFFPixel(row, offset, depth, c, bg)
+			}
+			if err := writeRGBTIFFRow(w, row); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		offset := 0
 		for x := bounds.Min.X; x < bounds.Max.X; x++ {
 			c := color.NRGBA64Model.Convert(img.At(x, y)).(color.NRGBA64)
-			r, g, b := flattenNRGBA64(c, bg)
-			if depth == 16 {
-				binary.LittleEndian.PutUint16(row[offset:offset+2], r)
-				binary.LittleEndian.PutUint16(row[offset+2:offset+4], g)
-				binary.LittleEndian.PutUint16(row[offset+4:offset+6], b)
-				offset += 6
-			} else {
-				row[offset+0] = uint8((uint32(r) + 128) / 257)
-				row[offset+1] = uint8((uint32(g) + 128) / 257)
-				row[offset+2] = uint8((uint32(b) + 128) / 257)
-				offset += 3
-			}
+			offset = putRGBTIFFPixel(row, offset, depth, c, bg)
 		}
-		n, err := w.Write(row)
-		if err != nil {
-			return fmt.Errorf("write TIFF pixels: %w", err)
+		if err := writeRGBTIFFRow(w, row); err != nil {
+			return err
 		}
-		if n != len(row) {
-			return fmt.Errorf("write TIFF pixels: %w", io.ErrShortWrite)
+	}
+	return nil
+}
+
+func writeLinearRGBTIFFPixels(ctx context.Context, w io.Writer, img *linearImage, depth int, background color.Color) error {
+	bg := tiffBackground(background)
+	row := make([]byte, img.w*3*(depth/8))
+	for y := 0; y < img.h; y++ {
+		if err := checkContext(ctx); err != nil {
+			return err
 		}
+		offset := 0
+		for x := 0; x < img.w; x++ {
+			c := linearPixelToNRGBA64(img.pix[y*img.w+x], depth)
+			offset = putRGBTIFFPixel(row, offset, depth, c, bg)
+		}
+		if err := writeRGBTIFFRow(w, row); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func linearPixelToNRGBA64(p pixel, depth int) color.NRGBA64 {
+	r := linearToSRGB16(p.r)
+	g := linearToSRGB16(p.g)
+	b := linearToSRGB16(p.b)
+	if depth == 8 {
+		r = uint16((uint32(r)+128)/257) * 257
+		g = uint16((uint32(g)+128)/257) * 257
+		b = uint16((uint32(b)+128)/257) * 257
+		a := uint16(math.Round(255*float64(clamp01f(p.a)))) * 257
+		return color.NRGBA64{R: r, G: g, B: b, A: a}
+	}
+	return color.NRGBA64{
+		R: r, G: g, B: b,
+		A: uint16(math.Round(65535 * float64(clamp01f(p.a)))),
+	}
+}
+
+func tiffBackground(background color.Color) color.NRGBA64 {
+	if background == nil {
+		return color.NRGBA64{R: 65535, G: 65535, B: 65535, A: 65535}
+	}
+	return color.NRGBA64Model.Convert(background).(color.NRGBA64)
+}
+
+func putRGBTIFFPixel(row []byte, offset, depth int, c, background color.NRGBA64) int {
+	r, g, b := flattenNRGBA64(c, background)
+	if depth == 16 {
+		binary.LittleEndian.PutUint16(row[offset:offset+2], r)
+		binary.LittleEndian.PutUint16(row[offset+2:offset+4], g)
+		binary.LittleEndian.PutUint16(row[offset+4:offset+6], b)
+		return offset + 6
+	}
+	row[offset+0] = uint8((uint32(r) + 128) / 257)
+	row[offset+1] = uint8((uint32(g) + 128) / 257)
+	row[offset+2] = uint8((uint32(b) + 128) / 257)
+	return offset + 3
+}
+
+func writeRGBTIFFRow(w io.Writer, row []byte) error {
+	n, err := w.Write(row)
+	if err != nil {
+		return fmt.Errorf("write TIFF pixels: %w", err)
+	}
+	if n != len(row) {
+		return fmt.Errorf("write TIFF pixels: %w", io.ErrShortWrite)
 	}
 	return nil
 }

@@ -8,6 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"golang.org/x/image/draw"
+	"golang.org/x/image/tiff"
 )
 
 func TestProcess16PreservesAdjacentCodes(t *testing.T) {
@@ -175,6 +178,95 @@ func BenchmarkProcess1080p(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+func BenchmarkProcessRealPhoto1080p(b *testing.B) {
+	src := benchmarkRealPhoto1080p(b)
+	p, err := New(DefaultConfig())
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("8-bit", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			if _, err := p.Process(context.Background(), src); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	src16 := imageToNRGBA64(src)
+	b.Run("16-bit", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			if _, err := p.Process16(context.Background(), src16); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func BenchmarkProcessFileRealPhotoTIFF1080p(b *testing.B) {
+	src := benchmarkRealPhoto1080p(b)
+	dir := b.TempDir()
+	input := filepath.Join(dir, "real-photo.png")
+	f, err := os.Create(input)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err = Encode(f, src, DefaultEncodeOptions(FormatPNG)); err != nil {
+		_ = f.Close()
+		b.Fatal(err)
+	}
+	if err = f.Close(); err != nil {
+		b.Fatal(err)
+	}
+	p, err := New(DefaultConfig())
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, compression := range []struct {
+		name  string
+		value tiff.CompressionType
+	}{
+		{"uncompressed", tiff.Uncompressed},
+		{"deflate", tiff.Deflate},
+	} {
+		b.Run(compression.name, func(b *testing.B) {
+			output := filepath.Join(dir, compression.name+".tif")
+			options := DefaultEncodeOptions(FormatTIFF)
+			options.TIFFCompression = compression.value
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if _, err := p.ProcessFile(context.Background(), input, output, options); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func benchmarkRealPhoto1080p(b testing.TB) *image.NRGBA {
+	b.Helper()
+	f, err := os.Open(filepath.Join("testdata", "real-photo.png"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	src, _, decodeErr := Decode(f)
+	closeErr := f.Close()
+	if decodeErr != nil {
+		b.Fatal(decodeErr)
+	}
+	if closeErr != nil {
+		b.Fatal(closeErr)
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, 1920, 1080))
+	sourceBounds := src.Bounds()
+	cropHeight := sourceBounds.Dx() * 9 / 16
+	cropTop := sourceBounds.Min.Y + (sourceBounds.Dy()-cropHeight)/2
+	crop := image.Rect(sourceBounds.Min.X, cropTop, sourceBounds.Max.X, cropTop+cropHeight)
+	draw.CatmullRom.Scale(dst, dst.Bounds(), src, crop, draw.Src, nil)
+	return dst
 }
 
 func difference16(a, b uint16) uint16 {

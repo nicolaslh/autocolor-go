@@ -147,8 +147,12 @@ func (p *Processor) ProcessFile(ctx context.Context, inputPath, outputPath strin
 	if err != nil {
 		return report, err
 	}
+	directRGBTIFF := options.Format == FormatTIFF && !options.PreserveAlpha
 	var dst image.Image
-	if depth == 16 {
+	var work *linearImage
+	if directRGBTIFF {
+		work, report, err = p.processLinear(ctx, src)
+	} else if depth == 16 {
 		dst, report, err = p.ProcessWithReport16(ctx, src)
 	} else {
 		dst, report, err = p.ProcessWithReport(ctx, src)
@@ -169,7 +173,15 @@ func (p *Processor) ProcessFile(ctx context.Context, inputPath, outputPath strin
 			_ = os.Remove(tmpName)
 		}
 	}()
-	if err = Encode(tmp, dst, options); err != nil {
+	if directRGBTIFF {
+		err = encodeLinearRGBTIFF(ctx, tmp, work, depth, options)
+		if err != nil {
+			err = fmt.Errorf("autocolor: encode %s: %w", options.Format, err)
+		}
+	} else {
+		err = Encode(tmp, dst, options)
+	}
+	if err != nil {
 		return report, err
 	}
 	if err = tmp.Sync(); err != nil {

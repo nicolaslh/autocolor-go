@@ -1,14 +1,14 @@
 package autocolor
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
-	"reflect"
 	"testing"
 )
 
-func TestRowBufferedSharpenMatchesFullImageReference(t *testing.T) {
+func TestRowBufferedSharpenMatchesFullImageReferenceAt16Bit(t *testing.T) {
 	for _, size := range [][2]int{{1, 1}, {3, 2}, {13, 9}} {
 		for _, sigma := range []float64{0.4, 0.8, 2.5} {
 			name := fmtSharpenCase(size[0], size[1], sigma)
@@ -20,13 +20,27 @@ func TestRowBufferedSharpenMatchesFullImageReference(t *testing.T) {
 				if err := actual.sharpen(context.Background(), cfg); err != nil {
 					t.Fatal(err)
 				}
-				if !reflect.DeepEqual(actual.pix, expected.pix) {
-					for i := range actual.pix {
-						if actual.pix[i] != expected.pix[i] {
-							t.Fatalf("pixel %d = %+v; full-buffer reference = %+v", i, actual.pix[i], expected.pix[i])
-						}
+				for i := range actual.pix {
+					got, want := actual.pix[i], expected.pix[i]
+					maxDelta := max(
+						math.Abs(float64(got.r-want.r)),
+						math.Abs(float64(got.g-want.g)),
+						math.Abs(float64(got.b-want.b)),
+					)
+					if maxDelta > 1e-6 || got.a != want.a {
+						t.Fatalf("pixel %d = %+v; full-buffer reference = %+v", i, got, want)
 					}
-					t.Fatal("row-buffered result differs from full-buffer reference")
+				}
+				actual16, err := actual.nrgba64(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				expected16, err := expected.nrgba64(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(actual16.Pix, expected16.Pix) {
+					t.Fatal("row-luminance cache changed final 16-bit output codes")
 				}
 			})
 		}
@@ -38,7 +52,14 @@ func sharpenFullImageReference(img *linearImage, cfg SharpenConfig) {
 	horizontal := make([]float32, len(img.pix))
 	blurred := make([]float32, len(img.pix))
 	for y := 0; y < img.h; y++ {
-		img.blurLuminanceRow(y, horizontal[y*img.w:(y+1)*img.w], kernel, radius)
+		for x := 0; x < img.w; x++ {
+			var value float32
+			for k := -radius; k <= radius; k++ {
+				src := img.pix[y*img.w+clampInt(x+k, 0, img.w-1)]
+				value += luminance(src) * kernel[k+radius]
+			}
+			horizontal[y*img.w+x] = value
+		}
 	}
 	for y := 0; y < img.h; y++ {
 		for x := 0; x < img.w; x++ {

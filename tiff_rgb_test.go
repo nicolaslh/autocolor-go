@@ -2,7 +2,9 @@ package autocolor
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"fmt"
 	"image"
 	"image/color"
 	"io"
@@ -83,6 +85,47 @@ func TestTIFFPreserveAlphaOptIn(t *testing.T) {
 	got := color.NRGBA64Model.Convert(decoded.At(0, 0)).(color.NRGBA64)
 	if got != src.NRGBA64At(0, 0) {
 		t.Fatalf("decoded pixel = %+v; want %+v", got, src.NRGBA64At(0, 0))
+	}
+}
+
+func TestLinearTIFFEncodingMatchesImagePath(t *testing.T) {
+	linear := patternedLinearImage(17, 11)
+	for _, depth := range []int{8, 16} {
+		for _, compression := range []tiff.CompressionType{tiff.Uncompressed, tiff.Deflate} {
+			name := fmt.Sprintf("%d-bit/compression_%d", depth, compression)
+			t.Run(name, func(t *testing.T) {
+				options := EncodeOptions{
+					Format: FormatTIFF, BitDepth: depth, TIFFCompression: compression,
+					DPI: 300, Background: color.NRGBA64{R: 50000, G: 40000, B: 30000, A: 65535},
+				}
+				var imagePath bytes.Buffer
+				if depth == 16 {
+					img, err := linear.nrgba64(context.Background())
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err = Encode(&imagePath, img, options); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					img, err := linear.nrgba(context.Background())
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err = Encode(&imagePath, img, options); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				var direct bytes.Buffer
+				if err := encodeLinearRGBTIFF(context.Background(), &direct, linear, depth, options); err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(direct.Bytes(), imagePath.Bytes()) {
+					t.Fatal("linear TIFF encoding differs from image-based encoding")
+				}
+			})
+		}
 	}
 }
 

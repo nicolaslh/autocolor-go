@@ -22,7 +22,7 @@
 - 大图的独立逐像素阶段按 `GOMAXPROCS` 静态分行并行，结果与单线程逐字节一致；小图自动串行
 - 上下文取消、原子文件写入、内存图像透明度保留和处理报告
 - 自动提取 JPEG、PNG 和经典 TIFF 的内嵌 ICC；也可用显式源 ICC 覆盖，并通过 LittleCMS 归一化为 sRGB
-- 默认输出无 Alpha、300 DPI 的 8/16-bit RGB TIFF，透明区域在线性光域铺白；可显式保留 Alpha
+- 默认输出无 Alpha、300 DPI 的 8/16-bit RGB TIFF，透明区域在线性光域铺白；线性缓冲按行直接编码，不构造整幅输出中间图；可显式保留 Alpha
 - 独立 LittleCMS 适配层，可用打印机 ICC 输出 16-bit CMYK TIFF
 
 ## 安装
@@ -148,6 +148,8 @@ options.DPI = 300
 options.PreserveAlpha = true
 ```
 
+`ProcessFile` 的默认 RGB TIFF 路径直接从处理后的线性缓冲按行编码。公共 `Encode` API 和 `PreserveAlpha` 兼容路径保持不变。
+
 ### 打印 ICC / CMYK
 
 安装 LittleCMS 工具后，传入打印机或印厂提供的输出 ICC：
@@ -176,6 +178,17 @@ err := converter.Convert(ctx, "corrected-rgb.tif", "print-cmyk.tif")
 - RGB TIFF 写入 300 DPI 元数据，但不会重采样图像或复制 EXIF；仍需保证像素尺寸满足成品尺寸，并在需要时单独迁移其他元数据。
 - 默认关闭 CLAHE，因为商品图、证件照和肤色通常更适合克制的全局调整。细节不足时再显式开启。
 - 核心像素和锐化行缓冲使用 `float32` 线性 RGB；默认 TIFF 路径从高位深输入一直保留到 16-bit RGB/CMYK 输出。
+
+## 性能基准
+
+仓库包含一张来自 Go 官方 `golang.org/x/image` 测试数据的实拍图片，许可信息见 `testdata/README.md`。基准在计时外将它居中裁剪并缩放到 1920x1080，用于覆盖真实纹理、暗部、高光和高饱和颜色；它比纯色合成图更能反映调色与锐化阶段的实际开销。
+
+```bash
+go test -run '^$' -bench BenchmarkProcessRealPhoto1080p -benchmem .
+go test -run '^$' -bench BenchmarkProcessFileRealPhotoTIFF1080p -benchmem .
+```
+
+第一组分别测量 8-bit 和 16-bit 内存处理，第二组测量从 PNG 解码到无压缩/Deflate 16-bit RGB TIFF 原子落盘的完整链路。基准结果受 CPU、`GOMAXPROCS` 和存储设备影响，适合在同一环境中比较提交前后变化。
 
 ## 设计边界
 
