@@ -1,0 +1,38 @@
+# Go build artifacts
+/autocolor
+/bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Test, coverage, and profiling output
+/coverage/
+coverage.out
+*.coverprofile
+*.prof
+*.pprof
+
+# Local runtime output
+*.log
+*.tmp
+*.temp
+
+# Local environment files
+.env
+.env.*
+!.env.example
+
+# Editors and IDEs
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# macOS
+.DS_Store
+._*
