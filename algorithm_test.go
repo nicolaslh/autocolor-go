@@ -157,8 +157,8 @@ func TestProcessFileDefaultsTo16BitTIFF(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := decoded.(*image.NRGBA64); !ok {
-		t.Fatalf("decoded output type = %T; want *image.NRGBA64", decoded)
+	if _, ok := decoded.(*image.RGBA64); !ok {
+		t.Fatalf("decoded output type = %T; want 16-bit RGB decoded as *image.RGBA64", decoded)
 	}
 }
 

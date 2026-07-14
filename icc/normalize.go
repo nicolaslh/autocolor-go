@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	autocolor "github.com/nicolaslh/autocolor-go"
+	"golang.org/x/image/tiff"
 )
 
 // NormalizeFileToSRGB converts an image with an explicit RGB source profile to
@@ -41,6 +42,8 @@ func NormalizeFileToSRGB(ctx context.Context, inputPath, outputTIFF, inputProfil
 		rawPath := raw.Name()
 		defer os.Remove(rawPath)
 		options := autocolor.DefaultEncodeOptions(autocolor.FormatTIFF)
+		options.PreserveAlpha = true
+		options.TIFFCompression = tiff.Uncompressed
 		if err = autocolor.Encode(raw, img, options); err != nil {
 			_ = raw.Close()
 			return err
@@ -53,6 +56,30 @@ func NormalizeFileToSRGB(ctx context.Context, inputPath, outputTIFF, inputProfil
 
 	converter := DefaultToSRGBConverter(inputProfile)
 	return converter.Convert(ctx, tiffInput, outputTIFF)
+}
+
+// NormalizeEmbeddedToSRGB extracts the image's embedded profile and converts
+// the image to a 16-bit sRGB TIFF. It returns ErrNoEmbeddedProfile when the
+// source has no profile.
+func NormalizeEmbeddedToSRGB(ctx context.Context, inputPath, outputTIFF string) error {
+	profile, err := ExtractEmbeddedProfile(inputPath)
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp("", "autocolor-embedded-*.icc")
+	if err != nil {
+		return fmt.Errorf("icc: create embedded profile file: %w", err)
+	}
+	profilePath := f.Name()
+	defer os.Remove(profilePath)
+	if _, err = f.Write(profile); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("icc: write embedded profile: %w", err)
+	}
+	if err = f.Close(); err != nil {
+		return fmt.Errorf("icc: close embedded profile: %w", err)
+	}
+	return NormalizeFileToSRGB(ctx, inputPath, outputTIFF, profilePath)
 }
 
 // IsSupportedInput reports whether the file extension can be normalized by

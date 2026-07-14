@@ -6,18 +6,36 @@ import (
 )
 
 func (img *linearImage) sharpen(ctx context.Context, cfg SharpenConfig) error {
-	blurred, err := img.gaussianBlurLuminance(ctx, cfg.Radius)
-	if err != nil {
-		return err
-	}
+	radius, kernel := gaussianKernel(cfg.Radius)
+	ringDepth := min(img.h, len(kernel))
+	ring := make([]float32, ringDepth*img.w)
+	rowOffsets := make([]int, len(kernel))
+	nextSourceRow := 0
 	for y := 0; y < img.h; y++ {
 		if err := checkContext(ctx); err != nil {
 			return err
 		}
+		neededMax := min(img.h-1, y+radius)
+		for nextSourceRow <= neededMax {
+			if err := checkContext(ctx); err != nil {
+				return err
+			}
+			dst := ring[(nextSourceRow%ringDepth)*img.w:]
+			img.blurLuminanceRow(nextSourceRow, dst[:img.w], kernel, radius)
+			nextSourceRow++
+		}
+		for k := -radius; k <= radius; k++ {
+			sourceY := clampInt(y+k, 0, img.h-1)
+			rowOffsets[k+radius] = (sourceY % ringDepth) * img.w
+		}
 		for x := 0; x < img.w; x++ {
 			i := y*img.w + x
 			originalY := luminance(img.pix[i])
-			detail := originalY - blurred[i]
+			var blurred float32
+			for k, rowOffset := range rowOffsets {
+				blurred += ring[rowOffset+x] * kernel[k]
+			}
+			detail := originalY - blurred
 			if math.Abs(float64(detail)) < cfg.Threshold {
 				continue
 			}
@@ -28,7 +46,7 @@ func (img *linearImage) sharpen(ctx context.Context, cfg SharpenConfig) error {
 	return nil
 }
 
-func (img *linearImage) gaussianBlurLuminance(ctx context.Context, sigma float64) ([]float32, error) {
+func gaussianKernel(sigma float64) (int, []float32) {
 	radius := max(1, int(math.Ceil(3*sigma)))
 	kernel := make([]float32, radius*2+1)
 	var sum float64
@@ -40,38 +58,37 @@ func (img *linearImage) gaussianBlurLuminance(ctx context.Context, sigma float64
 	for i := range kernel {
 		kernel[i] /= float32(sum)
 	}
+	return radius, kernel
+}
 
-	tmp := make([]float32, len(img.pix))
-	out := make([]float32, len(img.pix))
-	for y := 0; y < img.h; y++ {
-		if err := checkContext(ctx); err != nil {
-			return nil, err
+func (img *linearImage) blurLuminanceRow(y int, dst, kernel []float32, radius int) {
+	rowStart := y * img.w
+	leftEnd := min(radius, img.w)
+	for x := 0; x < leftEnd; x++ {
+		var value float32
+		for k := -radius; k <= radius; k++ {
+			src := img.pix[rowStart+clampInt(x+k, 0, img.w-1)]
+			value += luminance(src) * kernel[k+radius]
 		}
-		for x := 0; x < img.w; x++ {
-			var value float32
-			for k := -radius; k <= radius; k++ {
-				src := img.pix[y*img.w+clampInt(x+k, 0, img.w-1)]
-				weight := kernel[k+radius]
-				value += luminance(src) * weight
-			}
-			tmp[y*img.w+x] = value
-		}
+		dst[x] = value
 	}
-	for y := 0; y < img.h; y++ {
-		if err := checkContext(ctx); err != nil {
-			return nil, err
+	interiorEnd := max(radius, img.w-radius)
+	for x := radius; x < interiorEnd; x++ {
+		var value float32
+		base := rowStart + x - radius
+		for k, weight := range kernel {
+			value += luminance(img.pix[base+k]) * weight
 		}
-		for x := 0; x < img.w; x++ {
-			var value float32
-			for k := -radius; k <= radius; k++ {
-				src := tmp[clampInt(y+k, 0, img.h-1)*img.w+x]
-				weight := kernel[k+radius]
-				value += src * weight
-			}
-			out[y*img.w+x] = value
-		}
+		dst[x] = value
 	}
-	return out, nil
+	for x := max(leftEnd, interiorEnd); x < img.w; x++ {
+		var value float32
+		for k := -radius; k <= radius; k++ {
+			src := img.pix[rowStart+clampInt(x+k, 0, img.w-1)]
+			value += luminance(src) * kernel[k+radius]
+		}
+		dst[x] = value
+	}
 }
 
 func clampInt(v, low, high int) int {

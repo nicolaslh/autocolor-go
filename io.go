@@ -30,6 +30,13 @@ type EncodeOptions struct {
 	BitDepth int
 	// TIFFCompression accepts tiff.Uncompressed or tiff.Deflate.
 	TIFFCompression tiff.CompressionType
+	// PreserveAlpha keeps a fourth channel in TIFF output. By default, TIFF
+	// output is flattened onto Background in linear light for print workflows.
+	PreserveAlpha bool
+	// DPI sets flattened RGB TIFF X/Y resolution metadata. Zero selects 300 DPI.
+	DPI int
+	// Background is used when flattening TIFF alpha. Nil selects opaque white.
+	Background color.Color
 }
 
 func DefaultEncodeOptions(format Format) EncodeOptions {
@@ -37,7 +44,10 @@ func DefaultEncodeOptions(format Format) EncodeOptions {
 	if format == FormatTIFF {
 		depth = 16
 	}
-	return EncodeOptions{Format: format, JPEGQuality: 95, BitDepth: depth, TIFFCompression: tiff.Deflate}
+	return EncodeOptions{
+		Format: format, JPEGQuality: 95, BitDepth: depth, TIFFCompression: tiff.Deflate,
+		DPI: 300, Background: color.White,
+	}
 }
 
 // Decode reads JPEG, PNG, or TIFF data. The returned format is the decoder's format name.
@@ -83,7 +93,11 @@ func Encode(w io.Writer, img image.Image, options EncodeOptions) error {
 		if compression != tiff.Uncompressed && compression != tiff.Deflate {
 			return fmt.Errorf("autocolor: TIFF encoder supports only uncompressed or deflate compression")
 		}
-		err = tiff.Encode(w, img, &tiff.Options{Compression: compression})
+		if options.PreserveAlpha {
+			err = tiff.Encode(w, img, &tiff.Options{Compression: compression})
+		} else {
+			err = encodeRGBTIFF(w, img, depth, compression, options.DPI, options.Background)
+		}
 	default:
 		return fmt.Errorf("autocolor: unsupported output format %q", options.Format)
 	}

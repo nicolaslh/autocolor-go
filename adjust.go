@@ -44,9 +44,15 @@ func (img *linearImage) whiteBalance(ctx context.Context, cfg WhiteBalanceConfig
 	}
 	rGain := clamp(gsum/rsum, cfg.MinGain, cfg.MaxGain)
 	bGain := clamp(gsum/bsum, cfg.MinGain, cfg.MaxGain)
-	for i := range img.pix {
-		img.pix[i].r *= float32(rGain)
-		img.pix[i].b *= float32(bGain)
+	err = processRows(ctx, img.w, img.h, func(y int) {
+		for x := 0; x < img.w; x++ {
+			i := y*img.w + x
+			img.pix[i].r *= float32(rGain)
+			img.pix[i].b *= float32(bGain)
+		}
+	})
+	if err != nil {
+		return rGain, 1, bGain, confidence, err
 	}
 	return rGain, 1, bGain, confidence, nil
 }
@@ -66,43 +72,35 @@ func (img *linearImage) autoExposure(ctx context.Context, cfg ExposureConfig) (f
 	if denom <= 1e-12 {
 		return black, white, nil
 	}
-	for y := 0; y < img.h; y++ {
-		if err := checkContext(ctx); err != nil {
-			return black, white, err
-		}
+	err = processRows(ctx, img.w, img.h, func(y int) {
 		for x := 0; x < img.w; x++ {
 			p := &img.pix[y*img.w+x]
-			normalized := clamp01((float64(luminance(*p)) - black) / denom)
+			currentY := luminance(*p)
+			normalized := clamp01((float64(currentY) - black) / denom)
 			target := cfg.OutputBlack + normalized*(cfg.OutputWhite-cfg.OutputBlack)
-			applyLuminance(p, float32(target))
+			applyLuminanceFrom(p, currentY, float32(target))
 		}
-	}
-	return black, white, nil
+	})
+	return black, white, err
 }
 
 func (img *linearImage) toneCurve(ctx context.Context, strength float64) error {
-	for y := 0; y < img.h; y++ {
-		if err := checkContext(ctx); err != nil {
-			return err
-		}
+	return processRows(ctx, img.w, img.h, func(y int) {
 		for x := 0; x < img.w; x++ {
 			p := &img.pix[y*img.w+x]
-			yv := clamp01(float64(luminance(*p)))
+			currentY := luminance(*p)
+			yv := clamp01(float64(currentY))
 			perceptual := clamp01((116*labF(yv) - 16) / 100)
 			sCurve := perceptual * perceptual * (3 - 2*perceptual)
 			targetL := perceptual + (sCurve-perceptual)*strength
 			targetY := labInvF((targetL*100 + 16) / 116)
-			applyLuminance(p, float32(targetY))
+			applyLuminanceFrom(p, currentY, float32(targetY))
 		}
-	}
-	return nil
+	})
 }
 
 func (img *linearImage) adjustSaturation(ctx context.Context, cfg SaturationConfig) error {
-	for y := 0; y < img.h; y++ {
-		if err := checkContext(ctx); err != nil {
-			return err
-		}
+	return processRows(ctx, img.w, img.h, func(y int) {
 		for x := 0; x < img.w; x++ {
 			p := &img.pix[y*img.w+x]
 			yv := clamp01(float64(luminance(*p)))
@@ -112,8 +110,7 @@ func (img *linearImage) adjustSaturation(ctx context.Context, cfg SaturationConf
 			l, a, b := linearRGBToLab(float64(p.r), float64(p.g), float64(p.b))
 			setLabChromaInGamut(p, l, a, b, gain)
 		}
-	}
-	return nil
+	})
 }
 
 func (img *linearImage) luminanceRange(ctx context.Context, lowP, highP float64) (float64, float64, int, error) {

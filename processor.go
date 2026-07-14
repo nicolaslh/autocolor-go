@@ -198,10 +198,7 @@ func newLinearImage(ctx context.Context, src image.Image) (*linearImage, error) 
 
 func (img *linearImage) nrgba(ctx context.Context) (*image.NRGBA, error) {
 	out := image.NewNRGBA(image.Rect(0, 0, img.w, img.h))
-	for y := 0; y < img.h; y++ {
-		if err := checkContext(ctx); err != nil {
-			return nil, err
-		}
+	err := processRows(ctx, img.w, img.h, func(y int) {
 		for x := 0; x < img.w; x++ {
 			p := img.pix[y*img.w+x]
 			i := out.PixOffset(x, y)
@@ -210,16 +207,16 @@ func (img *linearImage) nrgba(ctx context.Context) (*image.NRGBA, error) {
 			out.Pix[i+2] = uint8((uint32(linearToSRGB16(p.b)) + 128) / 257)
 			out.Pix[i+3] = uint8(math.Round(255 * float64(clamp01f(p.a))))
 		}
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
 
 func (img *linearImage) nrgba64(ctx context.Context) (*image.NRGBA64, error) {
 	out := image.NewNRGBA64(image.Rect(0, 0, img.w, img.h))
-	for y := 0; y < img.h; y++ {
-		if err := checkContext(ctx); err != nil {
-			return nil, err
-		}
+	err := processRows(ctx, img.w, img.h, func(y int) {
 		for x := 0; x < img.w; x++ {
 			p := img.pix[y*img.w+x]
 			i := out.PixOffset(x, y)
@@ -228,6 +225,9 @@ func (img *linearImage) nrgba64(ctx context.Context) (*image.NRGBA64, error) {
 			binary.BigEndian.PutUint16(out.Pix[i+4:i+6], linearToSRGB16(p.b))
 			binary.BigEndian.PutUint16(out.Pix[i+6:i+8], uint16(math.Round(65535*float64(clamp01f(p.a)))))
 		}
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -275,13 +275,16 @@ func luminance(p pixel) float32 {
 }
 
 func applyLuminance(p *pixel, target float32) {
+	applyLuminanceFrom(p, luminance(*p), target)
+}
+
+func applyLuminanceFrom(p *pixel, current, target float32) {
 	target = clamp01f(target)
-	y := luminance(*p)
-	if y <= 1e-8 {
+	if current <= 1e-8 {
 		p.r, p.g, p.b = target, target, target
 		return
 	}
-	s := target / y
+	s := target / current
 	p.r, p.g, p.b = compressChroma(target, p.r*s, p.g*s, p.b*s)
 }
 

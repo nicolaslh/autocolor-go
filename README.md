@@ -5,7 +5,7 @@
 处理链路：
 
 ```text
-sRGB 解码 → 线性 RGB → 灰度世界白平衡 → 百分位曝光
+内嵌 ICC → sRGB → 线性 RGB → 灰度世界白平衡 → 百分位曝光
           → S 曲线 → LAB 饱和度 → CLAHE（可选）
           → Unsharp Mask → sRGB JPEG/PNG/TIFF → ICC/CMYK（可选）
 ```
@@ -19,8 +19,11 @@ sRGB 解码 → 线性 RGB → 灰度世界白平衡 → 百分位曝光
 - 在线性 RGB 中计算曝光，在感知亮度上应用 S 曲线，在 CIELAB 中调整饱和度
 - 亮度和 LAB 色度均采用保持亮度/色相的色域压缩，减少逐通道截断造成的偏色
 - 可选、限幅的 CLAHE 局部对比度增强
-- 上下文取消、原子文件写入、透明度保留和处理报告
-- 独立 LittleCMS 适配层，可将显式源 ICC 归一化为 sRGB，并用打印机 ICC 输出 16-bit CMYK TIFF
+- 大图的独立逐像素阶段按 `GOMAXPROCS` 静态分行并行，结果与单线程逐字节一致；小图自动串行
+- 上下文取消、原子文件写入、内存图像透明度保留和处理报告
+- 自动提取 JPEG、PNG 和经典 TIFF 的内嵌 ICC；也可用显式源 ICC 覆盖，并通过 LittleCMS 归一化为 sRGB
+- 默认输出无 Alpha、300 DPI 的 8/16-bit RGB TIFF，透明区域在线性光域铺白；可显式保留 Alpha
+- 独立 LittleCMS 适配层，可用打印机 ICC 输出 16-bit CMYK TIFF
 
 ## 安装
 
@@ -79,8 +82,10 @@ result, err := autocolor.AutoColor16(context.Background(), source)
 results := p.ProcessBatch(ctx, []autocolor.FileJob{
     {InputPath: "a.jpg", OutputPath: "a.tif", Options: autocolor.DefaultEncodeOptions(autocolor.FormatTIFF)},
     {InputPath: "b.jpg", OutputPath: "b.tif", Options: autocolor.DefaultEncodeOptions(autocolor.FormatTIFF)},
-}, 2) // 大图建议从 1 个 worker 开始，根据内存预算提高
+}, 2) // 单张大图已并行；批处理建议从 1 个 worker 开始，再按 CPU/内存预算提高
 ```
+
+需要限制单张图片的 CPU 并行度时，可通过 `runtime.GOMAXPROCS` 或环境变量 `GOMAXPROCS` 控制。
 
 要自定义参数，从 `DefaultConfig()` 开始修改：
 
@@ -106,7 +111,9 @@ autocolor -input input.png -output output.png -depth 16
 
 ### 输入 ICC 归一化
 
-核心算法要求输入为 sRGB。Adobe RGB、Display P3 或相机 RGB 图像应显式提供源 ICC，由 LittleCMS 先转换到 16-bit sRGB TIFF：
+核心算法要求输入为 sRGB。命令行会自动读取 JPEG APP2、PNG `iCCP` 或经典 TIFF tag 34675 中的内嵌 ICC，并由 LittleCMS 先转换到 16-bit sRGB TIFF。没有内嵌 profile 时按 sRGB 解释输入。
+
+需要覆盖错误或不可信的内嵌 profile 时，显式传入 `-input-icc`；该参数始终优先：
 
 ```bash
 autocolor \
@@ -121,9 +128,25 @@ autocolor \
 import "github.com/nicolaslh/autocolor-go/icc"
 
 err := icc.NormalizeFileToSRGB(ctx, "input.png", "srgb.tif", "/path/to/input.icc")
+
+// 或自动使用文件内嵌 profile
+err = icc.NormalizeEmbeddedToSRGB(ctx, "input.png", "srgb.tif")
 ```
 
-未传 `-input-icc` 时按 sRGB 解释输入。标准 Go 解码器不会自动应用图片内嵌 ICC，因此不能仅凭“文件带 profile”假设已经完成转换。
+自动或显式 ICC 归一化都需要系统可执行文件 `tificc`。profile 损坏或转换失败会直接返回错误，不会静默按 sRGB 继续。
+
+### RGB TIFF 输出
+
+TIFF 默认写为 3 通道 RGB、300 DPI；透明像素在线性光域铺到白色背景，以避免普通 sRGB 数值混合造成暗边。Go API 可修改背景、DPI，或显式保留第四个 Alpha 通道：
+
+```go
+options := autocolor.DefaultEncodeOptions(autocolor.FormatTIFF)
+options.Background = color.White
+options.DPI = 300
+
+// 仅用于确实需要透明 TIFF 的后续流程；该兼容路径使用编码器默认分辨率
+options.PreserveAlpha = true
+```
 
 ### 打印 ICC / CMYK
 
@@ -150,9 +173,9 @@ err := converter.Convert(ctx, "corrected-rgb.tif", "print-cmyk.tif")
 ## 打印说明
 
 - 处理过程不缩放图片。300 DPI 所需像素尺寸为“成品英寸 × 300”，例如 6×4 英寸至少需要 1800×1200 像素。
-- 当前编码器不写入物理 DPI/EXIF 元数据；请在排版或打印软件中设置成品尺寸和 300 DPI，并在需要时从原图复制元数据。
+- RGB TIFF 写入 300 DPI 元数据，但不会重采样图像或复制 EXIF；仍需保证像素尺寸满足成品尺寸，并在需要时单独迁移其他元数据。
 - 默认关闭 CLAHE，因为商品图、证件照和肤色通常更适合克制的全局调整。细节不足时再显式开启。
-- 核心像素和锐化缓冲使用 `float32` 线性 RGB；默认 TIFF 路径从高位深输入一直保留到 16-bit RGB/CMYK 输出。
+- 核心像素和锐化行缓冲使用 `float32` 线性 RGB；默认 TIFF 路径从高位深输入一直保留到 16-bit RGB/CMYK 输出。
 
 ## 设计边界
 

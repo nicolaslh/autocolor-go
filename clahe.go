@@ -33,23 +33,20 @@ func (img *linearImage) clahe(ctx context.Context, cfg CLAHEConfig) error {
 
 	xInterpolation := interpolationTable(img.w, xCenters)
 	yInterpolation := interpolationTable(img.h, yCenters)
-	for y := 0; y < img.h; y++ {
-		if err := checkContext(ctx); err != nil {
-			return err
-		}
+	return processRows(ctx, img.w, img.h, func(y int) {
 		yi := yInterpolation[y]
 		for x := 0; x < img.w; x++ {
 			xi := xInterpolation[x]
 			p := &img.pix[y*img.w+x]
-			oldY := clamp01(float64(luminance(*p)))
+			currentY := luminance(*p)
+			oldY := clamp01(float64(currentY))
 			bin := int(math.Round(oldY * float64(cfg.Bins-1)))
 			top := lerp(maps[yi.low*tilesX+xi.low][bin], maps[yi.low*tilesX+xi.high][bin], xi.weight)
 			bottom := lerp(maps[yi.high*tilesX+xi.low][bin], maps[yi.high*tilesX+xi.high][bin], xi.weight)
 			mapped := lerp(top, bottom, yi.weight)
-			applyLuminance(p, float32(lerp(oldY, mapped, cfg.Strength)))
+			applyLuminanceFrom(p, currentY, float32(lerp(oldY, mapped, cfg.Strength)))
 		}
-	}
-	return nil
+	})
 }
 
 func (img *linearImage) claheMap(x0, y0, x1, y1, bins int, clipLimit float64) []float64 {

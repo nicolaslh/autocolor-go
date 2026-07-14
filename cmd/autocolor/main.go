@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -51,6 +52,17 @@ func run() error {
 			return err
 		}
 		defer os.Remove(inputPath)
+	} else {
+		normalizedPath, normalizeErr := normalizeToSRGB(ctx, *input, "")
+		switch {
+		case normalizeErr == nil:
+			inputPath = normalizedPath
+			defer os.Remove(inputPath)
+		case errors.Is(normalizeErr, icc.ErrNoEmbeddedProfile):
+			// Images without an embedded profile are interpreted as sRGB.
+		default:
+			return normalizeErr
+		}
 	}
 
 	if *profile == "" {
@@ -116,7 +128,12 @@ func normalizeToSRGB(ctx context.Context, inputPath, inputProfile string) (strin
 		return "", err
 	}
 	_ = os.Remove(srgbPath)
-	if err = icc.NormalizeFileToSRGB(ctx, inputPath, srgbPath, inputProfile); err != nil {
+	if inputProfile == "" {
+		err = icc.NormalizeEmbeddedToSRGB(ctx, inputPath, srgbPath)
+	} else {
+		err = icc.NormalizeFileToSRGB(ctx, inputPath, srgbPath, inputProfile)
+	}
+	if err != nil {
 		_ = os.Remove(srgbPath)
 		return "", err
 	}
