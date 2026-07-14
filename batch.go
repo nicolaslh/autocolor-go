@@ -2,7 +2,6 @@ package autocolor
 
 import (
 	"context"
-	"runtime"
 	"sync"
 )
 
@@ -21,15 +20,16 @@ type FileResult struct {
 }
 
 // ProcessBatch processes jobs concurrently and returns results in input order.
-// A non-positive worker count uses GOMAXPROCS. One job failing does not cancel
-// other jobs; canceling ctx prevents remaining jobs from starting.
+// A non-positive worker count uses one worker to keep peak memory predictable.
+// One job failing does not cancel other jobs; canceling ctx prevents remaining
+// jobs from starting.
 func (p *Processor) ProcessBatch(ctx context.Context, jobs []FileJob, workers int) []FileResult {
 	results := make([]FileResult, len(jobs))
 	if len(jobs) == 0 {
 		return results
 	}
 	if workers <= 0 {
-		workers = runtime.GOMAXPROCS(0)
+		workers = 1
 	}
 	workers = min(workers, len(jobs))
 	queue := make(chan int, len(jobs))

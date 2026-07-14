@@ -6,7 +6,7 @@ import (
 )
 
 func (img *linearImage) sharpen(ctx context.Context, cfg SharpenConfig) error {
-	blurred, err := img.gaussianBlur(ctx, cfg.Radius)
+	blurred, err := img.gaussianBlurLuminance(ctx, cfg.Radius)
 	if err != nil {
 		return err
 	}
@@ -16,48 +16,45 @@ func (img *linearImage) sharpen(ctx context.Context, cfg SharpenConfig) error {
 		}
 		for x := 0; x < img.w; x++ {
 			i := y*img.w + x
-			original := img.pix[i]
-			if math.Abs(luminance(original)-luminance(blurred[i])) < cfg.Threshold {
+			originalY := luminance(img.pix[i])
+			detail := originalY - blurred[i]
+			if math.Abs(float64(detail)) < cfg.Threshold {
 				continue
 			}
-			img.pix[i].r = clamp01(original.r + cfg.Amount*(original.r-blurred[i].r))
-			img.pix[i].g = clamp01(original.g + cfg.Amount*(original.g-blurred[i].g))
-			img.pix[i].b = clamp01(original.b + cfg.Amount*(original.b-blurred[i].b))
+			target := originalY + float32(cfg.Amount)*detail
+			applyLuminance(&img.pix[i], target)
 		}
 	}
 	return nil
 }
 
-func (img *linearImage) gaussianBlur(ctx context.Context, sigma float64) ([]pixel, error) {
+func (img *linearImage) gaussianBlurLuminance(ctx context.Context, sigma float64) ([]float32, error) {
 	radius := max(1, int(math.Ceil(3*sigma)))
-	kernel := make([]float64, radius*2+1)
+	kernel := make([]float32, radius*2+1)
 	var sum float64
 	for i := -radius; i <= radius; i++ {
 		v := math.Exp(-float64(i*i) / (2 * sigma * sigma))
-		kernel[i+radius] = v
+		kernel[i+radius] = float32(v)
 		sum += v
 	}
 	for i := range kernel {
-		kernel[i] /= sum
+		kernel[i] /= float32(sum)
 	}
 
-	tmp := make([]pixel, len(img.pix))
-	out := make([]pixel, len(img.pix))
+	tmp := make([]float32, len(img.pix))
+	out := make([]float32, len(img.pix))
 	for y := 0; y < img.h; y++ {
 		if err := checkContext(ctx); err != nil {
 			return nil, err
 		}
 		for x := 0; x < img.w; x++ {
-			var p pixel
+			var value float32
 			for k := -radius; k <= radius; k++ {
 				src := img.pix[y*img.w+clampInt(x+k, 0, img.w-1)]
 				weight := kernel[k+radius]
-				p.r += src.r * weight
-				p.g += src.g * weight
-				p.b += src.b * weight
-				p.a += src.a * weight
+				value += luminance(src) * weight
 			}
-			tmp[y*img.w+x] = p
+			tmp[y*img.w+x] = value
 		}
 	}
 	for y := 0; y < img.h; y++ {
@@ -65,16 +62,13 @@ func (img *linearImage) gaussianBlur(ctx context.Context, sigma float64) ([]pixe
 			return nil, err
 		}
 		for x := 0; x < img.w; x++ {
-			var p pixel
+			var value float32
 			for k := -radius; k <= radius; k++ {
 				src := tmp[clampInt(y+k, 0, img.h-1)*img.w+x]
 				weight := kernel[k+radius]
-				p.r += src.r * weight
-				p.g += src.g * weight
-				p.b += src.b * weight
-				p.a += src.a * weight
+				value += src * weight
 			}
-			out[y*img.w+x] = p
+			out[y*img.w+x] = value
 		}
 	}
 	return out, nil

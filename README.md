@@ -13,12 +13,14 @@ sRGB 解码 → 线性 RGB → 灰度世界白平衡 → 百分位曝光
 ## 特性
 
 - 纯 Go 核心算法，支持 JPEG、PNG、TIFF
-- 默认忽略最暗/最亮各 5% 像素计算白平衡，限制通道增益，降低极端场景失控风险
-- 1%/99% 亮度百分位拉伸，带最小动态范围保护
-- 在线性 RGB 中计算曝光和对比度，在 CIELAB 中调整饱和度
+- 16-bit 输入、线性浮点处理和真实 16-bit TIFF 输出；保留高位深 PNG/TIFF 渐变精度
+- 默认忽略最暗/最亮各 5% 像素，以中性色权重计算白平衡，并在低置信度纯色场景自动跳过
+- 1%/99% 亮度百分位拉伸，带最小动态范围及打印黑白余量保护
+- 在线性 RGB 中计算曝光，在感知亮度上应用 S 曲线，在 CIELAB 中调整饱和度
+- 亮度和 LAB 色度均采用保持亮度/色相的色域压缩，减少逐通道截断造成的偏色
 - 可选、限幅的 CLAHE 局部对比度增强
 - 上下文取消、原子文件写入、透明度保留和处理报告
-- 独立 LittleCMS 适配层，可用打印机 ICC 输出 16-bit CMYK TIFF
+- 独立 LittleCMS 适配层，可将显式源 ICC 归一化为 sRGB，并用打印机 ICC 输出 16-bit CMYK TIFF
 
 ## 安装
 
@@ -65,13 +67,19 @@ func main() {
 result, err := autocolor.AutoColor(context.Background(), source)
 ```
 
+需要保留 16-bit 返回值时：
+
+```go
+result, err := autocolor.AutoColor16(context.Background(), source)
+```
+
 批量处理可限制并发数，返回结果仍与任务输入顺序一致：
 
 ```go
 results := p.ProcessBatch(ctx, []autocolor.FileJob{
     {InputPath: "a.jpg", OutputPath: "a.tif", Options: autocolor.DefaultEncodeOptions(autocolor.FormatTIFF)},
     {InputPath: "b.jpg", OutputPath: "b.tif", Options: autocolor.DefaultEncodeOptions(autocolor.FormatTIFF)},
-}, 2)
+}, 2) // 大图建议从 1 个 worker 开始，根据内存预算提高
 ```
 
 要自定义参数，从 `DefaultConfig()` 开始修改：
@@ -91,9 +99,31 @@ go install github.com/nicolaslh/autocolor-go/cmd/autocolor@latest
 
 autocolor -input input.jpg -output output.tif
 autocolor -input input.jpg -output output.tif -clahe
+autocolor -input input.png -output output.png -depth 16
 ```
 
-输出扩展名决定格式，可使用 `.jpg`、`.png`、`.tif` 或 `.tiff`。
+输出扩展名决定格式，可使用 `.jpg`、`.png`、`.tif` 或 `.tiff`。TIFF 默认 16-bit，JPEG/PNG 默认 8-bit；PNG 可用 `-depth 16` 显式输出 16-bit。
+
+### 输入 ICC 归一化
+
+核心算法要求输入为 sRGB。Adobe RGB、Display P3 或相机 RGB 图像应显式提供源 ICC，由 LittleCMS 先转换到 16-bit sRGB TIFF：
+
+```bash
+autocolor \
+  -input adobe-rgb.jpg \
+  -input-icc /path/to/AdobeRGB.icc \
+  -output corrected.tif
+```
+
+其他 Go 项目可直接调用：
+
+```go
+import "github.com/nicolaslh/autocolor-go/icc"
+
+err := icc.NormalizeFileToSRGB(ctx, "input.png", "srgb.tif", "/path/to/input.icc")
+```
+
+未传 `-input-icc` 时按 sRGB 解释输入。标准 Go 解码器不会自动应用图片内嵌 ICC，因此不能仅凭“文件带 profile”假设已经完成转换。
 
 ### 打印 ICC / CMYK
 
@@ -122,11 +152,11 @@ err := converter.Convert(ctx, "corrected-rgb.tif", "print-cmyk.tif")
 - 处理过程不缩放图片。300 DPI 所需像素尺寸为“成品英寸 × 300”，例如 6×4 英寸至少需要 1800×1200 像素。
 - 当前编码器不写入物理 DPI/EXIF 元数据；请在排版或打印软件中设置成品尺寸和 300 DPI，并在需要时从原图复制元数据。
 - 默认关闭 CLAHE，因为商品图、证件照和肤色通常更适合克制的全局调整。细节不足时再显式开启。
-- 核心处理使用浮点线性 RGB，但普通 RGB TIFF 由 Go 编码器写为 8-bit；ICC 路径由 LittleCMS 输出 16-bit CMYK。
+- 核心像素和锐化缓冲使用 `float32` 线性 RGB；默认 TIFF 路径从高位深输入一直保留到 16-bit RGB/CMYK 输出。
 
 ## 设计边界
 
-这是“稳定校正”而非“创意调色”。灰度世界白平衡在大面积单色画面、舞台灯光和日落等场景可能判断错误，因此默认限制增益在 0.67–1.50。对色彩准确性要求很高时，应允许关闭自动白平衡或使用已知白点/色卡流程。
+这是“稳定校正”而非“创意调色”。白平衡默认限制增益在 0.67–1.50，并对中性色不足的纯色画面跳过校正；舞台灯、夕阳等有意色偏场景仍建议关闭自动白平衡或使用已知白点/色卡流程。
 
 ## 开源协议
 

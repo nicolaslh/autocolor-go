@@ -5,38 +5,50 @@ import (
 	"math"
 )
 
-func (img *linearImage) whiteBalance(ctx context.Context, cfg WhiteBalanceConfig) (float64, float64, float64, error) {
+func (img *linearImage) whiteBalance(ctx context.Context, cfg WhiteBalanceConfig) (float64, float64, float64, float64, error) {
 	low, high, count, err := img.luminanceRange(ctx, cfg.LowPercentile, cfg.HighPercentile)
 	if err != nil || count == 0 {
-		return 1, 1, 1, err
+		return 1, 1, 1, 0, err
 	}
-	var rsum, gsum, bsum float64
+	var rsum, gsum, bsum, weightSum float64
 	var selected int
 	for y := 0; y < img.h; y++ {
 		if err := checkContext(ctx); err != nil {
-			return 1, 1, 1, err
+			return 1, 1, 1, 0, err
 		}
 		for x := 0; x < img.w; x++ {
 			p := img.pix[y*img.w+x]
-			lum := luminance(p)
+			lum := float64(luminance(p))
 			if p.a > 0.01 && lum >= low && lum <= high {
-				rsum += p.r
-				gsum += p.g
-				bsum += p.b
+				maxChannel := max(p.r, p.g, p.b)
+				var saturation float32
+				if maxChannel > 1e-8 {
+					saturation = (maxChannel - min(p.r, p.g, p.b)) / maxChannel
+				}
+				neutrality := 1 - clamp01f(saturation)
+				weight := float64(p.a * neutrality * neutrality)
+				rsum += float64(p.r) * weight
+				gsum += float64(p.g) * weight
+				bsum += float64(p.b) * weight
+				weightSum += weight
 				selected++
 			}
 		}
 	}
-	if selected == 0 || rsum <= 1e-12 || gsum <= 1e-12 || bsum <= 1e-12 {
-		return 1, 1, 1, nil
+	confidence := 0.0
+	if selected > 0 {
+		confidence = clamp(weightSum/float64(selected), 0, 1)
+	}
+	if selected == 0 || confidence < cfg.MinNeutralWeight || rsum <= 1e-12 || gsum <= 1e-12 || bsum <= 1e-12 {
+		return 1, 1, 1, confidence, nil
 	}
 	rGain := clamp(gsum/rsum, cfg.MinGain, cfg.MaxGain)
 	bGain := clamp(gsum/bsum, cfg.MinGain, cfg.MaxGain)
 	for i := range img.pix {
-		img.pix[i].r = clamp01(img.pix[i].r * rGain)
-		img.pix[i].b = clamp01(img.pix[i].b * bGain)
+		img.pix[i].r *= float32(rGain)
+		img.pix[i].b *= float32(bGain)
 	}
-	return rGain, 1, bGain, nil
+	return rGain, 1, bGain, confidence, nil
 }
 
 func (img *linearImage) autoExposure(ctx context.Context, cfg ExposureConfig) (float64, float64, error) {
@@ -60,8 +72,9 @@ func (img *linearImage) autoExposure(ctx context.Context, cfg ExposureConfig) (f
 		}
 		for x := 0; x < img.w; x++ {
 			p := &img.pix[y*img.w+x]
-			target := clamp01((luminance(*p) - black) / denom)
-			applyLuminance(p, target)
+			normalized := clamp01((float64(luminance(*p)) - black) / denom)
+			target := cfg.OutputBlack + normalized*(cfg.OutputWhite-cfg.OutputBlack)
+			applyLuminance(p, float32(target))
 		}
 	}
 	return black, white, nil
@@ -74,9 +87,12 @@ func (img *linearImage) toneCurve(ctx context.Context, strength float64) error {
 		}
 		for x := 0; x < img.w; x++ {
 			p := &img.pix[y*img.w+x]
-			v := clamp01(luminance(*p))
-			sCurve := v * v * (3 - 2*v)
-			applyLuminance(p, v+(sCurve-v)*strength)
+			yv := clamp01(float64(luminance(*p)))
+			perceptual := clamp01((116*labF(yv) - 16) / 100)
+			sCurve := perceptual * perceptual * (3 - 2*perceptual)
+			targetL := perceptual + (sCurve-perceptual)*strength
+			targetY := labInvF((targetL*100 + 16) / 116)
+			applyLuminance(p, float32(targetY))
 		}
 	}
 	return nil
@@ -89,13 +105,12 @@ func (img *linearImage) adjustSaturation(ctx context.Context, cfg SaturationConf
 		}
 		for x := 0; x < img.w; x++ {
 			p := &img.pix[y*img.w+x]
-			yv := clamp01(luminance(*p))
+			yv := clamp01(float64(luminance(*p)))
 			shadowWeight := clamp01((0.35 - yv) / 0.35)
 			highlightWeight := clamp01((yv - 0.70) / 0.30)
 			gain := cfg.Gain * (1 + cfg.ShadowBoost*shadowWeight - cfg.HighlightReduction*highlightWeight)
-			l, a, b := linearRGBToLab(p.r, p.g, p.b)
-			r, g, blue := labToLinearRGB(l, a*gain, b*gain)
-			p.r, p.g, p.b = clamp01(r), clamp01(g), clamp01(blue)
+			l, a, b := linearRGBToLab(float64(p.r), float64(p.g), float64(p.b))
+			setLabChromaInGamut(p, l, a, b, gain)
 		}
 	}
 	return nil
@@ -113,7 +128,7 @@ func (img *linearImage) luminanceRange(ctx context.Context, lowP, highP float64)
 			if p.a <= 0.01 {
 				continue
 			}
-			bin := int(math.Round(clamp01(luminance(p)) * (histogramBins - 1)))
+			bin := int(math.Round(clamp01(float64(luminance(p))) * (histogramBins - 1)))
 			hist[bin]++
 			count++
 		}
@@ -122,6 +137,30 @@ func (img *linearImage) luminanceRange(ctx context.Context, lowP, highP float64)
 		return 0, 1, 0, nil
 	}
 	return histogramQuantile(hist[:], count, lowP), histogramQuantile(hist[:], count, highP), count, nil
+}
+
+func setLabChromaInGamut(p *pixel, l, a, b, gain float64) {
+	r, g, blue := labToLinearRGB(l, a*gain, b*gain)
+	if rgbInGamut(r, g, blue) {
+		p.r, p.g, p.b = float32(r), float32(g), float32(blue)
+		return
+	}
+	low, high := 0.0, gain
+	for range 16 {
+		mid := (low + high) / 2
+		r, g, blue = labToLinearRGB(l, a*mid, b*mid)
+		if rgbInGamut(r, g, blue) {
+			low = mid
+		} else {
+			high = mid
+		}
+	}
+	r, g, blue = labToLinearRGB(l, a*low, b*low)
+	p.r, p.g, p.b = float32(clamp01(r)), float32(clamp01(g)), float32(clamp01(blue))
+}
+
+func rgbInGamut(r, g, b float64) bool {
+	return r >= 0 && r <= 1 && g >= 0 && g <= 1 && b >= 0 && b <= 1
 }
 
 func histogramQuantile(hist []int, count int, q float64) float64 {

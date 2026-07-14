@@ -8,41 +8,45 @@ import (
 func (img *linearImage) clahe(ctx context.Context, cfg CLAHEConfig) error {
 	tilesX := min(cfg.TilesX, img.w)
 	tilesY := min(cfg.TilesY, img.h)
-	tileW := (img.w + tilesX - 1) / tilesX
-	tileH := (img.h + tilesY - 1) / tilesY
 	maps := make([][]float64, tilesX*tilesY)
+	xCenters := make([]float64, tilesX)
+	yCenters := make([]float64, tilesY)
+	for tx := range tilesX {
+		x0, x1 := tx*img.w/tilesX, (tx+1)*img.w/tilesX
+		xCenters[tx] = float64(x0+x1-1) / 2
+	}
+	for ty := range tilesY {
+		y0, y1 := ty*img.h/tilesY, (ty+1)*img.h/tilesY
+		yCenters[ty] = float64(y0+y1-1) / 2
+	}
 
 	for ty := 0; ty < tilesY; ty++ {
 		if err := checkContext(ctx); err != nil {
 			return err
 		}
 		for tx := 0; tx < tilesX; tx++ {
-			x0, y0 := tx*tileW, ty*tileH
-			x1, y1 := min(x0+tileW, img.w), min(y0+tileH, img.h)
+			x0, y0 := tx*img.w/tilesX, ty*img.h/tilesY
+			x1, y1 := (tx+1)*img.w/tilesX, (ty+1)*img.h/tilesY
 			maps[ty*tilesX+tx] = img.claheMap(x0, y0, x1, y1, cfg.Bins, cfg.ClipLimit)
 		}
 	}
 
+	xInterpolation := interpolationTable(img.w, xCenters)
+	yInterpolation := interpolationTable(img.h, yCenters)
 	for y := 0; y < img.h; y++ {
 		if err := checkContext(ctx); err != nil {
 			return err
 		}
-		fy := (float64(y)+0.5)/float64(tileH) - 0.5
-		y0 := int(math.Floor(fy))
-		wy := fy - float64(y0)
-		y0, y1, wy := interpolationBounds(y0, wy, tilesY)
+		yi := yInterpolation[y]
 		for x := 0; x < img.w; x++ {
-			fx := (float64(x)+0.5)/float64(tileW) - 0.5
-			x0 := int(math.Floor(fx))
-			wx := fx - float64(x0)
-			x0, x1, wx := interpolationBounds(x0, wx, tilesX)
+			xi := xInterpolation[x]
 			p := &img.pix[y*img.w+x]
-			oldY := clamp01(luminance(*p))
+			oldY := clamp01(float64(luminance(*p)))
 			bin := int(math.Round(oldY * float64(cfg.Bins-1)))
-			top := lerp(maps[y0*tilesX+x0][bin], maps[y0*tilesX+x1][bin], wx)
-			bottom := lerp(maps[y1*tilesX+x0][bin], maps[y1*tilesX+x1][bin], wx)
-			mapped := lerp(top, bottom, wy)
-			applyLuminance(p, lerp(oldY, mapped, cfg.Strength))
+			top := lerp(maps[yi.low*tilesX+xi.low][bin], maps[yi.low*tilesX+xi.high][bin], xi.weight)
+			bottom := lerp(maps[yi.high*tilesX+xi.low][bin], maps[yi.high*tilesX+xi.high][bin], xi.weight)
+			mapped := lerp(top, bottom, yi.weight)
+			applyLuminance(p, float32(lerp(oldY, mapped, cfg.Strength)))
 		}
 	}
 	return nil
@@ -57,7 +61,7 @@ func (img *linearImage) claheMap(x0, y0, x1, y1, bins int, clipLimit float64) []
 			if p.a <= 0.01 {
 				continue
 			}
-			bin := int(math.Round(clamp01(luminance(p)) * float64(bins-1)))
+			bin := int(math.Round(clamp01(float64(luminance(p))) * float64(bins-1)))
 			hist[bin]++
 			count++
 		}
@@ -70,7 +74,7 @@ func (img *linearImage) claheMap(x0, y0, x1, y1, bins int, clipLimit float64) []
 		return result
 	}
 
-	limit := max(1, int(math.Round(clipLimit*float64(count)/float64(bins))))
+	limit := max(1, int(math.Ceil(clipLimit*float64(count)/float64(bins))))
 	excess := 0
 	for i, n := range hist {
 		if n > limit {
@@ -78,12 +82,7 @@ func (img *linearImage) claheMap(x0, y0, x1, y1, bins int, clipLimit float64) []
 			hist[i] = limit
 		}
 	}
-	for i := range hist {
-		hist[i] += excess / bins
-	}
-	for i := 0; i < excess%bins; i++ {
-		hist[(i*bins)/(excess%bins)]++
-	}
+	redistributeExcess(hist, limit, excess)
 
 	denom := 0
 	for _, n := range hist {
@@ -108,14 +107,56 @@ func (img *linearImage) claheMap(x0, y0, x1, y1, bins int, clipLimit float64) []
 	return result
 }
 
-func interpolationBounds(low int, weight float64, count int) (int, int, float64) {
-	if low < 0 {
-		return 0, 0, 0
+func redistributeExcess(hist []int, limit, excess int) {
+	for excess > 0 {
+		eligible := 0
+		for _, n := range hist {
+			if n < limit {
+				eligible++
+			}
+		}
+		if eligible == 0 {
+			return
+		}
+		share := max(1, excess/eligible)
+		for i := range hist {
+			if hist[i] >= limit || excess == 0 {
+				continue
+			}
+			add := min(share, limit-hist[i], excess)
+			hist[i] += add
+			excess -= add
+		}
 	}
-	if low >= count-1 {
-		return count - 1, count - 1, 0
+}
+
+type interpolation struct {
+	low, high int
+	weight    float64
+}
+
+func interpolationTable(length int, centers []float64) []interpolation {
+	result := make([]interpolation, length)
+	high := 1
+	for position := range length {
+		p := float64(position)
+		if len(centers) == 1 || p <= centers[0] {
+			result[position] = interpolation{low: 0, high: 0}
+			continue
+		}
+		if p >= centers[len(centers)-1] {
+			last := len(centers) - 1
+			result[position] = interpolation{low: last, high: last}
+			continue
+		}
+		for centers[high] < p {
+			high++
+		}
+		low := high - 1
+		weight := (p - centers[low]) / (centers[high] - centers[low])
+		result[position] = interpolation{low: low, high: high, weight: weight}
 	}
-	return low, low + 1, weight
+	return result
 }
 
 func lerp(a, b, t float64) float64 { return a + (b-a)*t }

@@ -19,6 +19,8 @@ type WhiteBalanceConfig struct {
 	HighPercentile float64
 	MinGain        float64
 	MaxGain        float64
+	// MinNeutralWeight skips correction when virtually every selected pixel is highly saturated.
+	MinNeutralWeight float64
 }
 
 type ExposureConfig struct {
@@ -27,11 +29,14 @@ type ExposureConfig struct {
 	WhitePercentile float64
 	// MinRange prevents nearly flat images from being stretched excessively.
 	MinRange float64
+	// OutputBlack and OutputWhite reserve linear-light headroom for print.
+	OutputBlack float64
+	OutputWhite float64
 }
 
 type ToneConfig struct {
 	Enabled bool
-	// Strength blends an S-curve into the original luminance, in [0, 1].
+	// Strength blends an S-curve into perceptual L* luminance, in [0, 1].
 	Strength float64
 }
 
@@ -64,11 +69,11 @@ func DefaultConfig() Config {
 	return Config{
 		WhiteBalance: WhiteBalanceConfig{
 			Enabled: true, LowPercentile: 0.05, HighPercentile: 0.95,
-			MinGain: 0.67, MaxGain: 1.50,
+			MinGain: 0.67, MaxGain: 1.50, MinNeutralWeight: 0.005,
 		},
 		Exposure: ExposureConfig{
 			Enabled: true, BlackPercentile: 0.01, WhitePercentile: 0.99,
-			MinRange: 0.08,
+			MinRange: 0.08, OutputBlack: 0.0008, OutputWhite: 0.98,
 		},
 		Tone: ToneConfig{Enabled: true, Strength: 0.30},
 		Saturation: SaturationConfig{
@@ -89,6 +94,9 @@ func (c Config) Validate() error {
 		if c.WhiteBalance.MinGain <= 0 || c.WhiteBalance.MaxGain < c.WhiteBalance.MinGain {
 			return fmt.Errorf("autocolor: invalid white-balance gain range")
 		}
+		if !inUnit(c.WhiteBalance.MinNeutralWeight) {
+			return fmt.Errorf("autocolor: white-balance minimum neutral weight must be in [0, 1]")
+		}
 	}
 	if c.Exposure.Enabled {
 		if err := percentileRange("exposure", c.Exposure.BlackPercentile, c.Exposure.WhitePercentile); err != nil {
@@ -97,6 +105,9 @@ func (c Config) Validate() error {
 		if c.Exposure.MinRange <= 0 || c.Exposure.MinRange > 1 {
 			return fmt.Errorf("autocolor: exposure minimum range must be in (0, 1]")
 		}
+		if c.Exposure.OutputBlack < 0 || c.Exposure.OutputWhite > 1 || c.Exposure.OutputBlack >= c.Exposure.OutputWhite {
+			return fmt.Errorf("autocolor: exposure output range must satisfy 0 <= black < white <= 1")
+		}
 	}
 	if c.Tone.Enabled && !inUnit(c.Tone.Strength) {
 		return fmt.Errorf("autocolor: tone strength must be in [0, 1]")
@@ -104,7 +115,7 @@ func (c Config) Validate() error {
 	if c.Saturation.Enabled && (c.Saturation.Gain < 0 || c.Saturation.ShadowBoost < 0 || c.Saturation.HighlightReduction < 0 || c.Saturation.HighlightReduction > 1) {
 		return fmt.Errorf("autocolor: invalid saturation settings")
 	}
-	if c.CLAHE.Enabled && (c.CLAHE.TilesX < 1 || c.CLAHE.TilesY < 1 || c.CLAHE.Bins < 2 || c.CLAHE.Bins > 4096 || c.CLAHE.ClipLimit <= 0 || !inUnit(c.CLAHE.Strength)) {
+	if c.CLAHE.Enabled && (c.CLAHE.TilesX < 1 || c.CLAHE.TilesY < 1 || c.CLAHE.Bins < 2 || c.CLAHE.Bins > 4096 || c.CLAHE.ClipLimit < 1 || !inUnit(c.CLAHE.Strength)) {
 		return fmt.Errorf("autocolor: invalid CLAHE settings")
 	}
 	if c.Sharpen.Enabled && (c.Sharpen.Radius <= 0 || c.Sharpen.Amount < 0 || c.Sharpen.Threshold < 0) {

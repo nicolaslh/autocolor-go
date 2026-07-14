@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"image/color"
 	"image/jpeg"
 	"image/png"
 	"io"
@@ -25,12 +26,18 @@ const (
 type EncodeOptions struct {
 	Format      Format
 	JPEGQuality int
+	// BitDepth is 8 or 16. Zero selects 16 for TIFF and 8 for JPEG/PNG.
+	BitDepth int
 	// TIFFCompression accepts tiff.Uncompressed or tiff.Deflate.
 	TIFFCompression tiff.CompressionType
 }
 
 func DefaultEncodeOptions(format Format) EncodeOptions {
-	return EncodeOptions{Format: format, JPEGQuality: 95, TIFFCompression: tiff.Deflate}
+	depth := 8
+	if format == FormatTIFF {
+		depth = 16
+	}
+	return EncodeOptions{Format: format, JPEGQuality: 95, BitDepth: depth, TIFFCompression: tiff.Deflate}
 }
 
 // Decode reads JPEG, PNG, or TIFF data. The returned format is the decoder's format name.
@@ -46,9 +53,20 @@ func Encode(w io.Writer, img image.Image, options EncodeOptions) error {
 	if img == nil {
 		return fmt.Errorf("autocolor: cannot encode a nil image")
 	}
-	var err error
+	depth, err := outputBitDepth(options.Format, options.BitDepth)
+	if err != nil {
+		return err
+	}
+	if depth == 16 {
+		img = imageToNRGBA64(img)
+	} else {
+		img = imageToNRGBA(img)
+	}
 	switch options.Format {
 	case FormatJPEG:
+		if depth != 8 {
+			return fmt.Errorf("autocolor: JPEG output supports only 8-bit samples")
+		}
 		quality := options.JPEGQuality
 		if quality == 0 {
 			quality = 95
@@ -111,7 +129,16 @@ func (p *Processor) ProcessFile(ctx context.Context, inputPath, outputPath strin
 		}
 	}
 
-	dst, report, err := p.ProcessWithReport(ctx, src)
+	depth, err := outputBitDepth(options.Format, options.BitDepth)
+	if err != nil {
+		return report, err
+	}
+	var dst image.Image
+	if depth == 16 {
+		dst, report, err = p.ProcessWithReport16(ctx, src)
+	} else {
+		dst, report, err = p.ProcessWithReport(ctx, src)
+	}
 	if err != nil {
 		return report, err
 	}
@@ -142,4 +169,48 @@ func (p *Processor) ProcessFile(ctx context.Context, inputPath, outputPath strin
 	}
 	ok = true
 	return report, nil
+}
+
+func outputBitDepth(format Format, requested int) (int, error) {
+	if requested == 0 {
+		if format == FormatTIFF {
+			return 16, nil
+		}
+		return 8, nil
+	}
+	if requested != 8 && requested != 16 {
+		return 0, fmt.Errorf("autocolor: output bit depth must be 8 or 16")
+	}
+	if format == FormatJPEG && requested != 8 {
+		return 0, fmt.Errorf("autocolor: JPEG output supports only 8-bit samples")
+	}
+	return requested, nil
+}
+
+func imageToNRGBA(src image.Image) image.Image {
+	if _, ok := src.(*image.NRGBA); ok {
+		return src
+	}
+	b := src.Bounds()
+	dst := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	for y := 0; y < b.Dy(); y++ {
+		for x := 0; x < b.Dx(); x++ {
+			dst.SetNRGBA(x, y, color.NRGBAModel.Convert(src.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA))
+		}
+	}
+	return dst
+}
+
+func imageToNRGBA64(src image.Image) image.Image {
+	if _, ok := src.(*image.NRGBA64); ok {
+		return src
+	}
+	b := src.Bounds()
+	dst := image.NewNRGBA64(image.Rect(0, 0, b.Dx(), b.Dy()))
+	for y := 0; y < b.Dy(); y++ {
+		for x := 0; x < b.Dx(); x++ {
+			dst.SetNRGBA64(x, y, color.NRGBA64Model.Convert(src.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA64))
+		}
+	}
+	return dst
 }
